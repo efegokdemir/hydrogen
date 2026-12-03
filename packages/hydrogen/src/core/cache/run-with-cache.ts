@@ -24,6 +24,17 @@ export type WaitUntil =
 /** The cache that holds entries, either a Web Cache API cache or a key-value store. */
 export type CacheInstance = WebCacheLike | KeyValueCacheLike;
 
+const backgroundRevalidationLocks = new WeakMap<CacheInstance, Set<string>>();
+
+function getBackgroundRevalidationLocks(cache: CacheInstance) {
+  let locks = backgroundRevalidationLocks.get(cache);
+  if (!locks) {
+    locks = new Set();
+    backgroundRevalidationLocks.set(cache, locks);
+  }
+  return locks;
+}
+
 /** The cache and the background-work function for `createRunWithCache`. */
 export type CreateRunWithCacheOptions = {
   /** The cache that holds entries. `createRunWithCache` throws a `TypeError` when the cache is neither a Web Cache API cache nor a key-value store. */
@@ -125,6 +136,7 @@ export class StaleFallbackDisabledError extends Error {}
  */
 export function createRunWithCache({ cache, waitUntil }: CreateRunWithCacheOptions): RunWithCache {
   const store = createNormalizedCacheStore(cache);
+  const revalidatingKeys = getBackgroundRevalidationLocks(cache);
 
   return async function runWithCache<T extends SerializableCacheValue>(
     options: RunWithCacheOptions,
@@ -168,11 +180,14 @@ export function createRunWithCache({ cache, waitUntil }: CreateRunWithCacheOptio
     options: RunWithCacheOptions,
     run: RunCallback<T>,
   ) {
+    if (revalidatingKeys.has(cacheKey)) return;
+
+    revalidatingKeys.add(cacheKey);
     const entry = runAndMaybeStore(cacheKey, options, run, {
       scheduleCacheWrite: false,
       background: true,
     });
-    schedule(entry.complete);
+    schedule(entry.complete.finally(() => revalidatingKeys.delete(cacheKey)));
   }
 
   async function refreshWithStaleFallback<T extends SerializableCacheValue>(

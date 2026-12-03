@@ -280,19 +280,14 @@ describe("createRunWithCache", () => {
     const cache = new MemoryKeyValueCache();
     const waitUntil = vi.fn();
     const runWithCache = createRunWithCache({ cache, waitUntil });
-    const firstRevalidation = Promise.withResolvers<{
-      data: { value: string };
-      shouldCache: boolean;
-    }>();
-    const secondRevalidation = Promise.withResolvers<{
+    const revalidation = Promise.withResolvers<{
       data: { value: string };
       shouldCache: boolean;
     }>();
     const run = vi
       .fn()
       .mockResolvedValueOnce({ data: { value: "first" }, shouldCache: true })
-      .mockReturnValueOnce(firstRevalidation.promise)
-      .mockReturnValueOnce(secondRevalidation.promise);
+      .mockReturnValue(revalidation.promise);
 
     await runWithCache({ key: "stale", strategy }, run);
     await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
@@ -307,20 +302,127 @@ describe("createRunWithCache", () => {
       { data: { value: "first" }, cacheStatus: "hit" },
     ]);
 
-    expect(waitUntil).toHaveBeenCalledTimes(3);
-    firstRevalidation.resolve({ data: { value: "second" }, shouldCache: true });
-    secondRevalidation.resolve({ data: { value: "second" }, shouldCache: true });
+    expect(waitUntil).toHaveBeenCalledTimes(2);
+    revalidation.resolve({ data: { value: "second" }, shouldCache: true });
     await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
-    expect(run.mock.calls).toEqual([
-      [{ background: false }],
-      [{ background: true }],
-      [{ background: true }],
-    ]);
+    expect(run.mock.calls).toEqual([[{ background: false }], [{ background: true }]]);
 
     await expect(runWithCache({ key: "stale", strategy }, run)).resolves.toEqual({
       data: { value: "second" },
       cacheStatus: "hit",
     });
+  });
+
+  it("deduplicates background revalidation across runners sharing a cache", async () => {
+    const cache = new MemoryKeyValueCache();
+    const waitUntil = vi.fn();
+    const firstRunWithCache = createRunWithCache({ cache, waitUntil });
+    const secondRunWithCache = createRunWithCache({ cache, waitUntil });
+    const revalidation = Promise.withResolvers<{
+      data: { value: string };
+      shouldCache: boolean;
+    }>();
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { value: "first" }, shouldCache: true })
+      .mockReturnValue(revalidation.promise);
+
+    await firstRunWithCache({ key: "shared-stale", strategy }, run);
+    await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
+    vi.advanceTimersByTime(2000);
+
+    await Promise.all([
+      firstRunWithCache({ key: "shared-stale", strategy }, run),
+      secondRunWithCache({ key: "shared-stale", strategy }, run),
+    ]);
+
+    expect(waitUntil).toHaveBeenCalledTimes(2);
+    expect(run.mock.calls).toEqual([[{ background: false }], [{ background: true }]]);
+
+    revalidation.resolve({ data: { value: "second" }, shouldCache: true });
+    await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
+  });
+
+  it("keeps background revalidation locks separate for different caches", async () => {
+    const firstCache = new MemoryKeyValueCache();
+    const secondCache = new MemoryKeyValueCache();
+    const firstWaitUntil = vi.fn();
+    const secondWaitUntil = vi.fn();
+    const firstRunWithCache = createRunWithCache({ cache: firstCache, waitUntil: firstWaitUntil });
+    const secondRunWithCache = createRunWithCache({
+      cache: secondCache,
+      waitUntil: secondWaitUntil,
+    });
+    const firstRevalidation = Promise.withResolvers<{
+      data: { value: string };
+      shouldCache: boolean;
+    }>();
+    const secondRevalidation = Promise.withResolvers<{
+      data: { value: string };
+      shouldCache: boolean;
+    }>();
+    const firstRun = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { value: "first" }, shouldCache: true })
+      .mockReturnValue(firstRevalidation.promise);
+    const secondRun = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { value: "first" }, shouldCache: true })
+      .mockReturnValue(secondRevalidation.promise);
+
+    await Promise.all([
+      firstRunWithCache({ key: "same-key", strategy }, firstRun),
+      secondRunWithCache({ key: "same-key", strategy }, secondRun),
+    ]);
+    await Promise.all([
+      ...firstWaitUntil.mock.calls.map(([promise]) => promise),
+      ...secondWaitUntil.mock.calls.map(([promise]) => promise),
+    ]);
+    vi.advanceTimersByTime(2000);
+
+    await Promise.all([
+      firstRunWithCache({ key: "same-key", strategy }, firstRun),
+      secondRunWithCache({ key: "same-key", strategy }, secondRun),
+    ]);
+
+    expect(firstWaitUntil).toHaveBeenCalledTimes(2);
+    expect(secondWaitUntil).toHaveBeenCalledTimes(2);
+    expect(firstRun).toHaveBeenCalledTimes(2);
+    expect(secondRun).toHaveBeenCalledTimes(2);
+
+    firstRevalidation.resolve({ data: { value: "second" }, shouldCache: true });
+    secondRevalidation.resolve({ data: { value: "second" }, shouldCache: true });
+    await Promise.all([
+      ...firstWaitUntil.mock.calls.map(([promise]) => promise),
+      ...secondWaitUntil.mock.calls.map(([promise]) => promise),
+    ]);
+  });
+
+  it("retries background revalidation after a refresh fails", async () => {
+    const cache = new MemoryKeyValueCache();
+    const waitUntil = vi.fn();
+    const runWithCache = createRunWithCache({ cache, waitUntil });
+    const run = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { value: "first" }, shouldCache: true })
+      .mockRejectedValueOnce(new Error("upstream failed"))
+      .mockResolvedValueOnce({ data: { value: "second" }, shouldCache: true });
+
+    await runWithCache({ key: "retry-stale", strategy }, run);
+    await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
+    vi.advanceTimersByTime(2000);
+
+    await runWithCache({ key: "retry-stale", strategy }, run);
+    await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
+
+    await runWithCache({ key: "retry-stale", strategy }, run);
+    await Promise.all(waitUntil.mock.calls.map(([promise]) => promise));
+
+    expect(run.mock.calls).toEqual([
+      [{ background: false }],
+      [{ background: true }],
+      [{ background: true }],
+    ]);
   });
 
   it("serves stale-if-error data when synchronous refresh fails", async () => {
